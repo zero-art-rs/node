@@ -66,7 +66,7 @@ zrt-zk = { git = "https://github.com/zero-art-rs/core.git", rev = "b84316dfc7ab7
 zrt-art = { git = "https://github.com/zero-art-rs/core.git", rev = "b84316dfc7ab74588f007842d68ec75e3774b9bc" }
 zrt-crypto = { git = "https://github.com/zero-art-rs/core.git", rev = "b84316dfc7ab74588f007842d68ec75e3774b9bc" }
 cortado = { git = "https://github.com/zero-art-rs/core.git", rev = "b84316dfc7ab74588f007842d68ec75e3774b9bc" }
-zrt-client-sdk = { git = "https://github.com/zero-art-rs/client-sdk.git", rev = "7a16b75c2db5df5f24c45b31474efcc2d22d1d31" }
+zrt-client-sdk = { git = "https://github.com/zero-art-rs/client-sdk.git", rev = "2ff1160ae4ad314b7e5d8ff17be4f36869ce7691" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

@@ -601,10 +601,7 @@ pub async fn get_opcode_and_input_for_art_update(
         }
         BranchChangeType::AddMember => (
             VerificationOpcode::AddMember,
-            EligibilityRequirement::Previleged((
-                get_left_most_leaf_public_key(&art).await?,
-                vec![],
-            )),
+            EligibilityRequirement::Previleged((privileged_owner_key(&art, is_current_epoch)?, vec![])),
         ),
         BranchChangeType::RemoveMember => {
             let target_leaf = art.node(&branch_changes.node_index)?;
@@ -616,7 +613,7 @@ pub async fn get_opcode_and_input_for_art_update(
 
             let eligibility = if matches!(target_leaf.data().status(), Some(LeafStatus::Active)) {
                 EligibilityRequirement::Previleged((
-                    get_left_most_leaf_public_key(&art).await?,
+                    privileged_owner_key(&art, is_current_epoch)?,
                     vec![],
                 ))
             } else {
@@ -654,6 +651,39 @@ fn active_owner_leaf(
     }
 }
 
+/// Owner key for a privileged change (AddMember, RemoveMember of an Active leaf) checked against
+/// `art`; `is_current_epoch` means `art` still holds this epoch's merged changes uncommitted.
+fn privileged_owner_key(
+    art: &PublicArt<CortadoAffine>,
+    is_current_epoch: bool,
+) -> Result<CortadoAffine, VerificationError> {
+    let owner_key = active_owner_leaf(art)?.data().public_key();
+
+    if is_current_epoch {
+        // The base tree does not show changes already merged into this epoch: the owner must
+        // also still be Active after them (its own Leave or removal may be among them).
+        let mut left_most = art.preview().root();
+        while let Some(node) = left_most.child(Direction::Left) {
+            left_most = node;
+        }
+        if !matches!(left_most.status(), Some(LeafStatus::Active)) {
+            return Err(VerificationError::NoActiveOwner);
+        }
+    }
+
+    Ok(owner_key)
+}
+
+/// Owner key that may sign DropGroup, given the stored ART of the group.
+fn drop_group_owner_key(
+    mut art: PublicArt<CortadoAffine>,
+) -> Result<CortadoAffine, VerificationError> {
+    // DropGroup opens the next epoch: check the owner after the current epoch's changes (the
+    // stored ART keeps them uncommitted), so an ex-owner cannot drop right after its Leave.
+    art.commit()?;
+    Ok(active_owner_leaf(&art)?.data().public_key())
+}
+
 pub async fn get_left_most_leaf_public_key(
     art: &PublicArt<CortadoAffine>,
 ) -> Result<CortadoAffine, VerificationError> {
@@ -667,12 +697,12 @@ pub async fn get_opcode_and_input_for_drop_group(
     let art = state.art_service.get_art(id, None).await?.art;
 
     // Only an Active owner may drop the group (not an ex-owner after Leave).
-    let leaf = active_owner_leaf(&art)?;
+    let owner_key = drop_group_owner_key(art)?;
 
     Ok((
         VerificationOpcode::DeleteChat,
         PublicInputs::Signature {
-            public_keys: vec![leaf.data().public_key()],
+            public_keys: vec![owner_key],
         },
     ))
 }
@@ -764,6 +794,37 @@ mod tests {
 
     fn pk(secret: u64) -> CortadoAffine {
         (CortadoAffine::generator() * Fr::from(secret)).into_affine()
+    }
+
+    fn owner_left_uncommitted() -> (PublicArt<CortadoAffine>, PublicArt<CortadoAffine>) {
+        let owner = PrivateArt::<CortadoAffine>::setup(&[Fr::from(11u64), Fr::from(12u64)])
+            .expect("setup");
+        let public = owner.public_art().clone();
+        let (_, leave, _): Built = owner.clone().leave_group(Fr::from(13u64)).expect("leave");
+        // As stored by the node: the Leave sits in the current epoch, not committed yet.
+        let mut pending = public.clone();
+        leave.apply(&mut pending).expect("apply leave");
+        (public, pending)
+    }
+
+    #[test]
+    fn drop_group_checks_the_state_after_this_epoch() {
+        let (public, pending) = owner_left_uncommitted();
+        assert_eq!(drop_group_owner_key(public).unwrap(), pk(11));
+        assert!(matches!(
+            drop_group_owner_key(pending),
+            Err(VerificationError::NoActiveOwner)
+        ));
+    }
+
+    #[test]
+    fn owner_rights_end_with_the_owners_leave_in_the_same_epoch() {
+        let (public, pending) = owner_left_uncommitted();
+        assert_eq!(privileged_owner_key(&public, true).unwrap(), pk(11));
+        assert!(matches!(
+            privileged_owner_key(&pending, true),
+            Err(VerificationError::NoActiveOwner)
+        ));
     }
 
     #[test]
