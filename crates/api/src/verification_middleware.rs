@@ -27,7 +27,7 @@ use types::protos::{FrameTbs, group_operation::Operation};
 use types::utils::ArtUpdate;
 use uuid::Uuid;
 use zrt_art::art::PublicArt;
-use zrt_art::art_node::{LeafIter, LeafStatus};
+use zrt_art::art_node::{ArtNode, LeafIter, LeafStatus};
 use zrt_art::changes::ApplicableChange;
 use zrt_art::changes::aggregations::AggregatedChange;
 use zrt_art::changes::branch_change::{BranchChange, BranchChangeType};
@@ -638,15 +638,26 @@ pub async fn get_opcode_and_input_for_art_update(
     ))
 }
 
-pub async fn get_left_most_leaf_public_key(
+/// The owner leaf (the leftmost leaf), only while it is Active: once the owner leaves or is
+/// confirm-removed, whoever knows that leaf's secret must not keep owner rights.
+fn active_owner_leaf(
     art: &PublicArt<CortadoAffine>,
-) -> Result<CortadoAffine, VerificationError> {
+) -> Result<&ArtNode<CortadoAffine>, VerificationError> {
     let mut left_most_leaf = art.root();
     while let Some(node) = left_most_leaf.child(Direction::Left) {
         left_most_leaf = node;
     }
 
-    Ok(left_most_leaf.data().public_key())
+    match left_most_leaf.data().status() {
+        Some(LeafStatus::Active) => Ok(left_most_leaf),
+        _ => Err(VerificationError::NoActiveOwner),
+    }
+}
+
+pub async fn get_left_most_leaf_public_key(
+    art: &PublicArt<CortadoAffine>,
+) -> Result<CortadoAffine, VerificationError> {
+    Ok(active_owner_leaf(art)?.data().public_key())
 }
 
 pub async fn get_opcode_and_input_for_drop_group(
@@ -655,17 +666,8 @@ pub async fn get_opcode_and_input_for_drop_group(
 ) -> Result<(VerificationOpcode, PublicInputs), VerificationError> {
     let art = state.art_service.get_art(id, None).await?.art;
 
-    let mut left_most_leaf = art.root();
-    let mut path = Vec::new();
-    while let Some(node) = left_most_leaf.child(Direction::Left) {
-        path.push(Direction::Left);
-        left_most_leaf = node;
-    }
-
-    let leaf = art.node(&NodeIndex::Direction(path))?;
-    if !leaf.is_leaf() {
-        return Err(VerificationError::InvalidInput);
-    }
+    // Only an Active owner may drop the group (not an ex-owner after Leave).
+    let leaf = active_owner_leaf(&art)?;
 
     Ok((
         VerificationOpcode::DeleteChat,
@@ -746,5 +748,54 @@ pub async fn verify(
     match verdict {
         true => Ok(()),
         false => Err(VerificationError::InvalidProof),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_ec::{AffineRepr, CurveGroup};
+    use cortado::Fr;
+    use futures::executor::block_on;
+    use zrt_art::art::{ArtAdvancedOps, PrivateArt};
+    use zrt_zk::art::ProverNodeData;
+
+    type Built = (Fr, BranchChange<CortadoAffine>, Vec<ProverNodeData<CortadoAffine>>);
+
+    fn pk(secret: u64) -> CortadoAffine {
+        (CortadoAffine::generator() * Fr::from(secret)).into_affine()
+    }
+
+    #[test]
+    fn left_most_leaf_requires_active_owner() {
+        let owner = PrivateArt::<CortadoAffine>::setup(&[Fr::from(11u64), Fr::from(12u64)])
+            .expect("setup");
+        let public = owner.public_art().clone();
+        assert_eq!(block_on(get_left_most_leaf_public_key(&public)).unwrap(), pk(11));
+
+        // The owner leaves: its leaf is PendingRemoval and its new secret is known to the ex-owner.
+        let (_, leave, _): Built = owner.clone().leave_group(Fr::from(13u64)).expect("leave");
+        let mut left = public.clone();
+        leave.apply(&mut left).expect("apply leave");
+        left.commit().expect("commit");
+        assert!(matches!(
+            block_on(get_left_most_leaf_public_key(&left)),
+            Err(VerificationError::NoActiveOwner)
+        ));
+
+        // The other member confirms the removal: the leaf is Blank.
+        let member = PrivateArt::new(left.clone(), Fr::from(12u64)).expect("member");
+        let owner_leaf = NodeIndex::from(left.root().path_to_leaf_with(pk(13)).expect("leaf"));
+        let (_, remove, _): Built = member
+            .clone()
+            .remove_member(&owner_leaf, Fr::from(14u64))
+            .expect("confirm remove");
+        let mut removed = left.clone();
+        remove.apply(&mut removed).expect("apply remove");
+        removed.commit().expect("commit");
+        assert!(matches!(
+            block_on(get_left_most_leaf_public_key(&removed)),
+            Err(VerificationError::NoActiveOwner)
+        ));
     }
 }

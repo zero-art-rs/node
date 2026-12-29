@@ -63,6 +63,8 @@ pub enum VerificationError {
     Mongo(#[from] mongodb::error::Error),
     #[error("NotFound")]
     NotFound,
+    #[error("The group has no active owner")]
+    NoActiveOwner,
     #[error("Fail to perform post verification")]
     FailedPostVerification,
 }
