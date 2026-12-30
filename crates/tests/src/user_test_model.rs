@@ -771,8 +771,16 @@ impl UserTestModel {
         status_check: Option<StatusCode>,
     ) -> eyre::Result<(reqwest::Response, BytesMut)> {
         let mut rng = StdRng::seed_from_u64(rand::random());
+        self.leave_group_with_secret(Fr::rand(&mut rng), status_check)
+            .await
+    }
 
-        let new_secret_key = Fr::rand(&mut rng);
+    /// [`Self::leave_group`] with the given new secret for the leaving leaf.
+    pub async fn leave_group_with_secret(
+        &mut self,
+        new_secret_key: Fr,
+        status_check: Option<StatusCode>,
+    ) -> eyre::Result<(reqwest::Response, BytesMut)> {
         let (_, leve_group_changes, prover_branch) = self.art.leave_group(new_secret_key)?;
 
         let tbs_frame = FrameTbs {
@@ -987,6 +995,19 @@ impl UserTestModel {
     }
 
     pub async fn delete_group(&mut self) -> eyre::Result<(reqwest::Response, BytesMut)> {
+        let delete_response = self.drop_group_signed_by(self.art.leaf_secret_key()).await?;
+
+        assert_eq!(delete_response.0.status(), StatusCode::NO_CONTENT);
+        self.epoch += 1;
+
+        Ok(delete_response)
+    }
+
+    /// Sends DropGroup for the next epoch signed with `sk`; returns the response unchecked.
+    pub async fn drop_group_signed_by(
+        &self,
+        sk: Fr,
+    ) -> eyre::Result<(reqwest::Response, BytesMut)> {
         let nonce = Self::new_nonce();
 
         let challenge = self.get_challenge().await?;
@@ -1005,22 +1026,16 @@ impl UserTestModel {
         tbs_frame.encode(&mut buf).unwrap();
         let msg = &*Sha3_256::digest(&*buf).to_vec();
 
-        let pk = vec![self.art.leaf_public_key()];
-        let signature = sign(&vec![self.art.leaf_secret_key()], &pk, msg).unwrap();
+        let pk = vec![CortadoAffine::generator().mul(sk).into_affine()];
+        let signature = sign(&vec![sk], &pk, msg).unwrap();
         let verification_result = verify(&signature, &pk, msg);
         assert!(verification_result.is_ok());
 
-        let delete_response = self
-            .send_frame(Frame {
-                frame: Some(tbs_frame),
-                proof: signature,
-            })
-            .await?;
-
-        assert_eq!(delete_response.0.status(), StatusCode::NO_CONTENT);
-        self.epoch += 1;
-
-        Ok(delete_response)
+        self.send_frame(Frame {
+            frame: Some(tbs_frame),
+            proof: signature,
+        })
+        .await
     }
 
     fn sign_and_check_signature(&self, msg: &[u8], sk: Fr) -> eyre::Result<Vec<u8>> {

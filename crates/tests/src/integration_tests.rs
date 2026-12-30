@@ -753,6 +753,47 @@ async fn test_delete_group() -> eyre::Result<()> {
     Ok(())
 }
 
+/// After its Leave, the ex-owner still knows the secret of the owner leaf it had: that must
+/// not let it drop the group (the stored ART keeps the Leave uncommitted until the next epoch).
+#[tokio::test]
+async fn test_ex_owner_cannot_drop_group_after_leave() -> eyre::Result<()> {
+    init_tracing_for_test();
+
+    let (mut owner, _) = UserTestModel::new(GROUP_SIZE).await;
+    let owner_leaf_sk = owner.art.leaf_secret_key();
+    owner.leave_group(Some(StatusCode::OK)).await?;
+
+    let (response, _) = owner.drop_group_signed_by(owner_leaf_sk).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+/// After its Leave, the ex-owner must not add members with the key it left on its leaf.
+#[tokio::test]
+async fn test_ex_owner_cannot_add_member_after_leave() -> eyre::Result<()> {
+    init_tracing_for_test();
+
+    let mut rng = StdRng::seed_from_u64(7);
+    let (mut owner, _) = UserTestModel::new(GROUP_SIZE).await;
+
+    // The ex-owner knows the key it puts on its leaf when leaving.
+    let leave_sk = Fr::rand(&mut rng);
+    let (_, leave_change, _) = owner.art.clone().leave_group(leave_sk)?;
+    owner
+        .leave_group_with_secret(leave_sk, Some(StatusCode::OK))
+        .await?;
+
+    // Its view once the Leave epoch is committed: the owner leaf holds `leave_sk`.
+    let mut after_leave = owner.art.public_art().clone();
+    leave_change.apply(&mut after_leave)?;
+    after_leave.commit()?;
+    owner.art = PrivateArt::new(after_leave, leave_sk)?;
+
+    let (response, _) = owner.add_member(Fr::rand(&mut rng), None).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_send_aggregated_change() -> eyre::Result<()> {
     init_tracing_for_test();
